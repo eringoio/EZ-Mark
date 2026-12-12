@@ -167,6 +167,8 @@ def test_display_export_routes_match_localized_screen(locale):
         with SessionLocal() as session:
             exam = MockExam(
                 name="Synthetic Export",
+                status="archived",
+                archived_previous_status="results_ready",
                 assessment_type="generic_test",
                 pass_mark_value=50,
                 pass_mark_type="percentage",
@@ -401,7 +403,9 @@ def _build_scored_exam(session, qr_token: str = "tok-ss1"):
         printed_student_number=student.student_number,
     )
     batch = ScanBatch(exam_id=exam.id, uploaded_file_name="s.pdf", uploaded_file_path="x")
-    page = ScannedPage(scan_batch=batch, sheet_instance=instance, page_no=1, image_path="x")
+    page = ScannedPage(
+        scan_batch=batch, sheet_instance=instance, page_no=1, image_path="x", alignment_status="ok"
+    )
     session.add_all([*questions, instance, batch, page])
     session.flush()
     for question, (_, _, answer) in zip(questions, _QUESTIONS, strict=True):

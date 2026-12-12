@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
@@ -16,6 +17,7 @@ from app.models import (
     PeerReviewRating,
     PeerReviewSubmissionPage,
 )
+from app.routes.exports import prepare_final_export
 from app.services.archive_service import is_purged_scan_path
 from app.services.demo_service import ensure_uploads_allowed
 from app.services.exam_service import ensure_not_archived
@@ -242,6 +244,17 @@ def peer_review_scan_batches(
     )
 
 
+def _identical_upload(stored: str, content: bytes) -> bool:
+    root = (get_settings().data_root / "uploaded_scans").resolve()
+    path = (get_settings().data_root / stored).resolve()
+    return (
+        path.is_relative_to(root)
+        and path.is_file()
+        and path.stat().st_size == len(content)
+        and path.read_bytes() == content
+    )
+
+
 @router.post("/exams/{exam_id}/peer-review/scan-batches/upload")
 async def upload_peer_review_scan_batch(
     exam_id: int,
@@ -262,7 +275,17 @@ async def upload_peer_review_scan_batch(
         if not content:
             continue
         safe_name = Path(file.filename).name
-        path = upload_dir / safe_name
+        prior = db.scalars(
+            select(PeerReviewBatch.uploaded_file_path).where(
+                PeerReviewBatch.form_id == form.id,
+                PeerReviewBatch.rater_group_id == rater_group_id,
+                PeerReviewBatch.detected_pages > 0,
+            )
+        )
+        if any(_identical_upload(stored, content) for stored in prior):
+            errors.append(_("peer_file_repeated"))
+            continue
+        path = upload_dir / f"{uuid4().hex}{Path(safe_name).suffix.lower()}"
         path.write_bytes(content)
         try:
             batch = create_peer_review_batch(
@@ -270,6 +293,7 @@ async def upload_peer_review_scan_batch(
             )
             process_peer_review_batch(db, batch)
         except (ValueError, Exception) as exc:  # noqa: BLE001 - surface per-file failures
+            db.rollback()
             errors.append(f"{safe_name}: {exc}")
     refresh_peer_review_exam_status(db, exam, form)
     target = f"/exams/{exam_id}/peer-review/scan-batches"
@@ -609,21 +633,27 @@ def recalculate_peer_review_results_route(
 
 @router.get("/exams/{exam_id}/peer-review/exports/summary.xlsx")
 def peer_review_summary_export(exam_id: int, db: Session = Depends(get_db)) -> FileResponse:
-    form = get_or_create_form(db, _peer_exam(db, exam_id, allow_archived=True))
+    exam = _peer_exam(db, exam_id, allow_archived=True)
+    prepare_final_export(db, exam)
+    form = get_or_create_form(db, exam)
     path = export_path(generate_peer_review_summary_export(db, form, "xlsx"))
     return FileResponse(path, filename=path.name)
 
 
 @router.get("/exams/{exam_id}/peer-review/exports/raw-ratings.xlsx")
 def peer_review_raw_export(exam_id: int, db: Session = Depends(get_db)) -> FileResponse:
-    form = get_or_create_form(db, _peer_exam(db, exam_id, allow_archived=True))
+    exam = _peer_exam(db, exam_id, allow_archived=True)
+    prepare_final_export(db, exam)
+    form = get_or_create_form(db, exam)
     path = export_path(generate_peer_review_raw_ratings_export(db, form, "xlsx"))
     return FileResponse(path, filename=path.name)
 
 
 @router.get("/exams/{exam_id}/peer-review/exports/group-results.xlsx")
 def peer_review_group_export(exam_id: int, db: Session = Depends(get_db)) -> FileResponse:
-    form = get_or_create_form(db, _peer_exam(db, exam_id, allow_archived=True))
+    exam = _peer_exam(db, exam_id, allow_archived=True)
+    prepare_final_export(db, exam)
+    form = get_or_create_form(db, exam)
     path = export_path(generate_peer_review_group_results_export(db, form, "xlsx"))
     return FileResponse(path, filename=path.name)
 

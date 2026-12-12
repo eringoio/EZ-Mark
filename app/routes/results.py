@@ -10,8 +10,10 @@ from app.services.peer_review_insights_service import build_peer_review_insights
 from app.services.peer_review_scoring_service import recalculate_anonymous_peer_review_results
 from app.services.peer_review_workflow_service import refresh_peer_review_exam_status
 from app.services.scoring_service import (
+    maybe_finalize_exam,
     question_analysis,
     recalculate_exam_results,
+    results_complete,
     summarize_results,
 )
 from app.services.templates import templates
@@ -36,7 +38,7 @@ def results_page(request: Request, exam_id: int, db: Session = Depends(get_db)) 
             },
         )
 
-    results = list(exam.results)
+    results = list(exam.results) if exam.status == "archived" or results_complete(db, exam) else []
     results.sort(key=lambda r: (r.total_score is None, -(r.total_score or 0)))
     summary = summarize_results(results)
     analysis_rows = question_analysis(db, exam)
@@ -93,8 +95,8 @@ def set_pass_mark(
         raise HTTPException(status_code=400)
     exam.pass_mark_type = pass_mark_type if pass_mark_value is not None else None
     exam.pass_mark_value = pass_mark_value if pass_mark_type else None
-    recalculate_exam_results(db, exam)
     db.commit()
+    maybe_finalize_exam(db, exam)
     return RedirectResponse(f"/exams/{exam_id}/results", status_code=303)
 
 
@@ -108,8 +110,5 @@ def recalculate_results(exam_id: int, db: Session = Depends(get_db)) -> Redirect
             refresh_peer_review_exam_status(db, exam, form)
             return RedirectResponse(f"/exams/{exam_id}/results", status_code=303)
         recalculate_exam_results(db, exam)
-    else:
-        recalculate_exam_results(db, exam)
-    exam.status = "results_ready"
-    db.commit()
+    maybe_finalize_exam(db, exam)
     return RedirectResponse(f"/exams/{exam_id}/results", status_code=303)

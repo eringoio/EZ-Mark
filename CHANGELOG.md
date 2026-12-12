@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Verify QR orientation, process candidate images lazily and protect prior answers during failed retries.
+- Require explicit Standard Test duplicate decisions and complete sheets before final exports. Prevent repeated Peer Evaluation file uploads within a group.
+
 ## [1.0.0] — Initial public release
 
 First public version of EZ Mark, the local-first OMR scanner app for Standard Tests and Peer Evaluation.

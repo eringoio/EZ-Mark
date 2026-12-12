@@ -162,14 +162,48 @@ def process_peer_review_batch(
             status_counts={},
         )
 
+    if (
+        not force
+        and db.scalar(
+            select(PeerReviewRating.id).where(
+                PeerReviewRating.batch_id == batch.id, PeerReviewRating.reviewed_at.is_not(None)
+            )
+        )
+        is not None
+    ):
+        raise ValueError("Cannot reprocess reviewed ratings without explicit confirmation.")
+    page_paths = _extract_pages_for_peer_review(batch)
+    if not page_paths:
+        raise ValueError("No pages were extracted.")
+    from app.services.scan_batch_service import discard_rendered_files
+
+    previous = [
+        path
+        for page in db.scalars(
+            select(PeerReviewSubmissionPage).where(PeerReviewSubmissionPage.batch_id == batch.id)
+        )
+        for path in (page.image_path, page.aligned_image_path)
+        if path
+    ]
+    try:
+        summary = _replace_peer_pages(db, batch, page_paths)
+    except Exception:
+        db.rollback()
+        discard_rendered_files(page_paths, include_aligned=True)
+        raise
+    discard_rendered_files(previous)
+    return summary
+
+
+def _replace_peer_pages(
+    db: Session, batch: PeerReviewBatch, page_paths: list[str]
+) -> PeerReviewScanProcessingSummary:
     db.query(PeerReviewRating).filter(PeerReviewRating.batch_id == batch.id).delete()
     db.query(PeerReviewSubmissionPage).filter(
         PeerReviewSubmissionPage.batch_id == batch.id
     ).delete()
     batch.status = "processing"
-    db.commit()
-
-    page_paths = _extract_pages_for_peer_review(batch)
+    db.flush()
     detected_pages = 0
     problem_pages = 0
     ratings_created = 0
@@ -396,7 +430,11 @@ def _align_peer_review_page(
         return None, "not_aligned"
     data_root = get_settings().data_root
     source_path = data_root / relative_image_path
+    from app.services.scan_batch_service import orient_generated_page
+
     image = cv2.imread(str(source_path))
+    if image is not None and page.qr_token:
+        image = orient_generated_page(image, page.qr_token)
     if image is None:
         return None, "failed"
     result = align_page(
@@ -408,5 +446,6 @@ def _align_peer_review_page(
     if result.status == "failed":
         return None, "failed"
     aligned_path = source_path.with_name(f"{source_path.stem}_aligned.png")
-    cv2.imwrite(str(aligned_path), result.image)
+    if not cv2.imwrite(str(aligned_path), result.image):
+        return None, "failed"
     return data_relative_path(aligned_path), result.status

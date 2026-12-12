@@ -125,8 +125,10 @@ def _session_state(db: Session, exam) -> dict:
         # overview card and ``exam.status`` cannot contradict each other.
         if not (batch_count or uploaded_pages or rating_count or has_results):
             state = "no_scans"
-        elif review_count > 0:
+        elif review_count > 0 or exam.status == "needs_review":
             state = "needs_review"
+            if not review_count:
+                review_url = upload_url
         elif has_results:
             state = "results_ready"
         elif rating_count:
@@ -143,8 +145,11 @@ def _session_state(db: Session, exam) -> dict:
         review_url = f"/exams/{exam.id}/review"
         if not batch_count:
             state = "no_scans"
-        elif review_count > 0:
+        elif review_count > 0 or exam.status == "needs_review":
             state = "needs_review"
+            has_results = False
+            if not review_count:
+                review_url = upload_url
         elif has_results:
             state = "results_ready"
         else:

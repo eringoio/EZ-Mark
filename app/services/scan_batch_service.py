@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import shutil
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -95,10 +96,53 @@ def process_scan_batch(db: Session, batch: ScanBatch, force: bool = False) -> Sc
             "Use 'Reprocess unmatched pages' instead, or explicitly reprocess "
             "from the original upload to discard that work."
         )
+    previous = [
+        path
+        for page in batch.scanned_pages
+        for path in (page.image_path, page.aligned_image_path)
+        if path
+    ]
+    page_paths = _extract_pages(batch)
+    if not page_paths:
+        raise ValueError("No pages were extracted.")
+    try:
+        summary = _replace_pages(db, batch, page_paths)
+    except Exception:
+        db.rollback()
+        discard_rendered_files(page_paths, include_aligned=True)
+        raise
+    discard_rendered_files(previous)
+    return summary
+
+
+def discard_rendered_files(paths, *, include_aligned=False):
+    """Remove only generated page files inside EZ Mark's per-attempt directories."""
+    root = (get_settings().data_root / "processed_pages").resolve()
+    for relative in paths:
+        path = (get_settings().data_root / relative).resolve()
+        if not path.is_relative_to(root):
+            continue
+        parts = path.relative_to(root).parts
+        if (
+            len(parts) != 4
+            or not parts[0].startswith("exam_")
+            or not parts[1].startswith("batch_")
+            or len(parts[2]) != 32
+            or any(c not in "0123456789abcdef" for c in parts[2])
+        ):
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            if include_aligned:
+                path.with_name(f"{path.stem}_aligned.png").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove obsolete rendered page")
+
+
+def _replace_pages(db: Session, batch: ScanBatch, page_paths: list[str]) -> ScanProcessingSummary:
     batch.status = "processing"
     batch.scanned_pages.clear()
-    db.commit()
-    page_paths = _extract_pages(batch)
+    db.flush()
     detected_pages = 0
     problem_pages = 0
     responses_created = 0
@@ -272,10 +316,17 @@ def _extract_pages(batch: ScanBatch) -> list[str]:
     data_root = get_settings().data_root
     uploaded_path = data_root / batch.uploaded_file_path
     processed_dir = data_root / "processed_pages" / f"exam_{batch.exam_id}" / f"batch_{batch.id}"
+    processed_dir = processed_dir / uuid4().hex
     processed_dir.mkdir(parents=True, exist_ok=True)
     suffix = uploaded_path.suffix.lower()
     if suffix == ".pdf":
-        return _render_pdf_pages(uploaded_path, processed_dir)
+        try:
+            return _render_pdf_pages(uploaded_path, processed_dir)
+        except Exception:
+            discard_rendered_files(
+                [data_relative_path(p) for p in processed_dir.glob("page_*.png")]
+            )
+            raise
     if suffix in {".jpg", ".jpeg", ".png"}:
         target = processed_dir / uploaded_path.name
         shutil.copyfile(uploaded_path, target)
@@ -318,8 +369,8 @@ def _detect_qr_token(image_path: Path, debug_context: dict | None = None) -> str
         return None
     detector = cv2.QRCodeDetector()
     candidates = _qr_detection_candidates(image)
-    debug_payload["candidate_count"] = len(candidates)
     for candidate in candidates:
+        debug_payload["candidate_count"] += 1
         token, points = _try_detect_and_decode(detector, candidate.image)
         _record_qr_attempt(debug_payload, candidate, "detectAndDecode", token, points)
         if token:
@@ -365,12 +416,15 @@ def _detect_qr_token(image_path: Path, debug_context: dict | None = None) -> str
             _write_qr_debug_payload(debug_payload)
             return multi_token
     debug_payload["final_reason"] = _qr_failure_reason(debug_payload["candidate_attempts"])
-    _save_qr_candidate_crops(debug_context or {}, candidates, debug_payload)
+    if _scan_debug_enabled():
+        _save_qr_candidate_crops(
+            debug_context or {}, _qr_detection_candidates(image), debug_payload
+        )
     _write_qr_debug_payload(debug_payload)
     return None
 
 
-def _qr_detection_candidates(image) -> list[QrCandidate]:
+def _qr_detection_candidates(image) -> Iterator[QrCandidate]:
     height, width = image.shape[:2]
     region_specs = (
         ("full_image", 0.00, 0.00, 1.00, 1.00),
@@ -393,43 +447,38 @@ def _qr_detection_candidates(image) -> list[QrCandidate]:
         if crop.size:
             crops.append((region, crop))
 
-    candidates = []
     for region, crop in crops:
         for rotation, rotated in _qr_rotations(crop):
             for preprocess, processed in _qr_preprocess_variants(rotated):
                 name = f"{region}_rot{rotation}_{preprocess}"
-                candidates.append(
-                    QrCandidate(
-                        name=name,
-                        region=region,
-                        rotation=rotation,
-                        preprocess=preprocess,
-                        image=processed,
-                        shape=tuple(processed.shape),
-                    )
+                yield QrCandidate(
+                    name=name,
+                    region=region,
+                    rotation=rotation,
+                    preprocess=preprocess,
+                    image=processed,
+                    shape=tuple(processed.shape),
                 )
-    return candidates
 
 
-def _qr_rotations(image) -> list[tuple[int, any]]:
-    return [
-        (0, image),
-        (90, cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)),
-        (180, cv2.rotate(image, cv2.ROTATE_180)),
-        (270, cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)),
-    ]
+def _qr_rotations(image) -> Iterator[tuple[int, object]]:
+    yield 0, image
+    yield 90, cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+    yield 180, cv2.rotate(image, cv2.ROTATE_180)
+    yield 270, cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
 
-def _qr_preprocess_variants(image) -> list[tuple[str, any]]:
+def _qr_preprocess_variants(image) -> Iterator[tuple[str, object]]:
+    yield "original_color", image
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if len(image.shape) == 3 else image
-    variants = [
-        ("original_color", image),
-        ("grayscale", gray),
-        ("gray_2x", cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)),
-        ("gray_3x", cv2.resize(gray, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)),
-    ]
+    yield "grayscale", gray
+    for scale in (2, 3):
+        yield (
+            f"gray_{scale}x",
+            cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC),
+        )
     _ignored, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    variants.append(("otsu_threshold", otsu))
+    yield "otsu_threshold", otsu
     adaptive = cv2.adaptiveThreshold(
         gray,
         255,
@@ -438,11 +487,10 @@ def _qr_preprocess_variants(image) -> list[tuple[str, any]]:
         31,
         5,
     )
-    variants.append(("adaptive_threshold", adaptive))
+    yield "adaptive_threshold", adaptive
     blurred = cv2.GaussianBlur(gray, (0, 0), 1.0)
     sharpened = cv2.addWeighted(gray, 1.45, blurred, -0.45, 0)
-    variants.append(("light_sharpen_gray", sharpened))
-    return variants
+    yield "light_sharpen_gray", sharpened
 
 
 def _try_detect_and_decode(detector, image) -> tuple[str, any]:
@@ -583,7 +631,7 @@ def _annotate_qr_debug_match(
 
 def _save_qr_candidate_crops(
     debug_context: dict,
-    candidates: list[QrCandidate],
+    candidates: Iterator[QrCandidate],
     payload: dict,
 ) -> None:
     if not _scan_debug_enabled():
@@ -637,17 +685,40 @@ def _save_qr_candidate_crops(
     payload["candidate_crops_count"] = len(manifest)
 
 
+def orient_generated_page(image, token: str):
+    """Both controlled layouts print the QR at top right. Verify identity before rotating."""
+    height, width = image.shape[:2]
+    if min(height, width) < 10:
+        return None
+    h, w = int(height * 0.40), int(width * 0.40)
+    detector = cv2.QRCodeDetector()
+    for corner, rotation in (
+        (image[:h, -w:], None),
+        (image[-h:, :w], cv2.ROTATE_180),
+        (image[:h, :w], cv2.ROTATE_90_CLOCKWISE),
+        (image[-h:, -w:], cv2.ROTATE_90_COUNTERCLOCKWISE),
+    ):
+        for candidate in (corner, cv2.resize(corner, None, fx=0.65, fy=0.65)):
+            decoded, _ = _try_detect_and_decode(detector, candidate)
+            if decoded and normalize_qr_token(decoded) == normalize_qr_token(token):
+                return image if rotation is None else cv2.rotate(image, rotation)
+    return None
+
+
 def align_scanned_page(scanned_page: ScannedPage, sheet_instance: SheetInstance) -> None:
     """Warp the scanned page into canonical page space using corner markers.
 
     Updates ``aligned_image_path`` and ``alignment_status`` on the page (no
-    commit). On failure the page keeps the original image and the naive
-    coordinate mapping still applies.
+    commit). Failed alignment prevents automatic acceptance.
     """
     data_root = get_settings().data_root
     source_path = data_root / scanned_page.image_path
     image = load_image_for_omr(source_path, context="alignment")
+    if image is not None and scanned_page.qr_token:
+        image = orient_generated_page(image, scanned_page.qr_token)
     if image is None:
+        scanned_page.aligned_image_path = scanned_page.image_path
+        scanned_page.review_status = "needs_review"
         scanned_page.alignment_status = "failed"
         return
 
@@ -802,6 +873,9 @@ def _read_responses_for_sheet(
             for choice in question["choices"]
         }
         classification = classify_bubble_fills(fills, settings=settings)
+        if scanned_page.alignment_status == "failed":
+            # Never auto-accept answers sampled in the wrong coordinate space.
+            classification = classify_bubble_fills({})
         db.add(
             Response(
                 scanned_page_id=scanned_page.id,
@@ -931,28 +1005,12 @@ def _handle_duplicate_page(
     if existing is None:
         return 0
     scanned_page.duplicate_of_page_id = existing.id
-    if _can_auto_replace(existing, scanned_page):
-        existing.review_status = "replaced"
-        existing.replaced_by_page_id = scanned_page.id
-        scanned_page.review_status = "ok"
-        scanned_page.qr_status = "ok"
-        scanned_page.mapping_note = f"Auto-replaced scan page {existing.id}."
-        return 0
+    # A repeated QR identifies the form, not which answers should prevail.
+    # Retain candidate rows for an explicit replacement, outside the active set.
     scanned_page.review_status = "duplicate_pending"
     scanned_page.qr_status = "duplicate_pending"
     scanned_page.mapping_note = f"Duplicate of accepted scan page {existing.id}."
-    db.flush()
-    removed = db.query(Response).filter(Response.scanned_page_id == scanned_page.id).count()
-    db.query(Response).filter(Response.scanned_page_id == scanned_page.id).delete()
-    return removed
-
-
-def _can_auto_replace(existing: ScannedPage, new_page: ScannedPage) -> bool:
-    if existing.qr_status == "manual" or new_page.alignment_status == "failed":
-        return False
-    return not any(
-        response.status == "reviewed" or response.reviewed_at for response in existing.responses
-    )
+    return 0
 
 
 def _safe_filename(filename: str) -> str:

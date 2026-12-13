@@ -81,10 +81,16 @@ def refresh_peer_review_exam_status(
         or 0
     )
 
-    if peer_review_has_results(db, form.id):
-        status = "results_ready"
-    elif unresolved:
+    missing = db.scalar(
+        select(PeerReviewBatch.id).where(
+            PeerReviewBatch.form_id == form.id,
+            PeerReviewBatch.total_pages != PeerReviewBatch.detected_pages,
+        )
+    )
+    if unresolved or missing is not None:
         status = "needs_review"
+    elif peer_review_has_results(db, form.id):
+        status = "results_ready"
     elif total_ratings:
         status = "ready_to_score"
     elif batch_count:

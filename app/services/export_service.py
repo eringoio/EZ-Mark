@@ -9,18 +9,36 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database import data_relative_path, ensure_data_directories
-from app.models import Export, MockExam, Question, Response
+from app.models import Export, MockExam, Question, Response, ScannedPage, SheetInstance
 
 
 def generate_student_summary_export(db: Session, exam: MockExam, file_type: str) -> str:
-    rows = [_student_summary_row(exam, result) for result in exam.results]
+    included = {link.student_id for link in exam.students if link.included}
+    rows = [
+        _student_summary_row(exam, result)
+        for result in exam.results
+        if result.student_id in included
+    ]
     headers = _student_summary_headers(exam)
     return _write_export(db, exam, "student_summary", file_type, headers, rows)
 
 
 def generate_per_question_export(db: Session, exam: MockExam, file_type: str) -> str:
     responses = list(
-        db.scalars(select(Response).join(Response.question).where(Question.exam_id == exam.id))
+        db.scalars(
+            select(Response)
+            .join(Response.question)
+            .join(ScannedPage, Response.scanned_page_id == ScannedPage.id)
+            .join(SheetInstance, ScannedPage.sheet_instance_id == SheetInstance.id)
+            .where(
+                Question.exam_id == exam.id,
+                SheetInstance.exam_id == exam.id,
+                SheetInstance.student_id.in_(
+                    [link.student_id for link in exam.students if link.included]
+                ),
+                ScannedPage.review_status.in_(("ok", "needs_review")),
+            )
+        )
     )
     rows = [_per_question_row(response, exam) for response in responses]
     headers = [

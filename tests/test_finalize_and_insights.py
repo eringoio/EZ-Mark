@@ -81,7 +81,9 @@ def _scanned_exam(session: Session, response_status: str = "unclear") -> dict:
     batch = ScanBatch(
         exam_id=exam.id, uploaded_file_name="scan.pdf", uploaded_file_path="x", total_pages=1
     )
-    page = ScannedPage(scan_batch=batch, sheet_instance=instance, page_no=1, image_path="x")
+    page = ScannedPage(
+        scan_batch=batch, sheet_instance=instance, page_no=1, image_path="x", alignment_status="ok"
+    )
     response = Response(
         scanned_page=page,
         question=question,

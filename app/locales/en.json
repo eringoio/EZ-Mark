@@ -1,4 +1,6 @@
 {
+  "peer_file_repeated": "This exact file has already been counted for this group. Check the uploaded pages.",
+  "export_incomplete": "Resolve missing sheets, duplicate pages and outstanding reviews before exporting final results.",
   "demo": {
     "status": "Demo Mode",
     "banner": "This demo contains fully synthetic example data and may be reset at any time. Uploads and imports are disabled.",

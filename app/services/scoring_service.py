@@ -68,27 +68,65 @@ class ClassResultSummary:
     average_total: float | None
 
 
-def maybe_finalize_exam(db: Session, exam: MockExam) -> bool:
-    """Advance the exam status after scans or review changes.
-
-    When at least one scanned page is matched to a sheet and no review
-    problems remain, results are recalculated automatically and the exam
-    becomes ``results_ready``. Otherwise the exam is marked ``needs_review``.
-    Returns True when results were recalculated.
-    """
-    has_matched_page = any(
-        page.sheet_instance_id is not None
-        for batch in exam.scan_batches
-        for page in batch.scanned_pages
-    )
-    if exam.assessment_type == "peer_review" and not has_matched_page:
-        has_matched_page = bool(
-            db.scalar(select(PeerReviewRating.id).where(PeerReviewRating.exam_id == exam.id))
-        )
-    if not has_matched_page:
+def results_complete(db: Session, exam: MockExam) -> bool:
+    """Require a decision for every uploaded page and every required participant sheet."""
+    if count_reviewable(db, exam.id):
         return False
+    if exam.assessment_type == "peer_review":
+        from app.models import PeerReviewBatch, PeerReviewForm
 
-    if count_reviewable(db, exam.id) == 0:
+        batches = db.scalars(
+            select(PeerReviewBatch).join(PeerReviewForm).where(PeerReviewForm.exam_id == exam.id)
+        )
+        if any(b.total_pages != b.detected_pages for b in batches):
+            return False
+        return (
+            db.scalar(select(PeerReviewRating.id).where(PeerReviewRating.exam_id == exam.id))
+            is not None
+        )
+
+    included = {link.student_id for link in exam.students if link.included}
+    expected = {}
+    for question in exam.questions:
+        expected.setdefault(question.physical_sheet_id, set()).add(question.id)
+    required = {s.id for s in exam.physical_sheets if s.required and s.id in expected}
+    seen = set()
+    for batch in exam.scan_batches:
+        if not batch.scanned_pages or (
+            batch.total_pages and len(batch.scanned_pages) != batch.total_pages
+        ):
+            return False
+        for page in batch.scanned_pages:
+            if page.review_status in ("replaced", "ignored_duplicate"):
+                continue
+            sheet = page.sheet_instance
+            if (
+                page.review_status not in ("ok", "needs_review")
+                or sheet is None
+                or sheet.exam_id != exam.id
+                or page.alignment_status == "failed"
+                or not page.responses
+            ):
+                return False
+            key = (sheet.student_id, sheet.physical_sheet_id)
+            ids = {r.question_id for r in page.responses}
+            if (
+                key in seen
+                or len(ids) != len(page.responses)
+                or ids != expected.get(sheet.physical_sheet_id)
+            ):
+                return False
+            seen.add(key)
+    return bool(included.intersection(student for student, _ in seen)) and all(
+        (student, sheet) in seen for student in included for sheet in required
+    )
+
+
+def maybe_finalize_exam(db: Session, exam: MockExam) -> bool:
+    """Finalize only reconciled runs."""
+    if not exam.scan_batches and exam.assessment_type != "peer_review":
+        return False
+    if results_complete(db, exam):
         recalculate_exam_results(db, exam)
         exam.status = "results_ready"
         db.commit()
@@ -249,6 +287,7 @@ def _calculate_student_result(db: Session, exam: MockExam, student_id: int) -> S
             .join(ScannedPage)
             .where(SheetInstance.exam_id == exam.id)
             .where(SheetInstance.student_id == student_id)
+            .where(ScannedPage.review_status.in_(("ok", "needs_review")))
         )
     )
     missing_required_sheet = not required_sheet_ids.issubset(scanned_sheet_ids)

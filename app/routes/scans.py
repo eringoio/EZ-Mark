@@ -31,6 +31,7 @@ from app.services.exam_service import get_run_or_404
 from app.services.image_loading_service import inspect_image_loading_for_omr
 from app.services.qr_token_service import generate_qr_token
 from app.services.scan_batch_service import (
+    _handle_duplicate_page,
     _read_responses_for_sheet,
     align_scanned_page,
     create_scan_batch,
@@ -158,6 +159,7 @@ def map_scanned_page(
     align_scanned_page(page, sheet_instance)
     responses_created = _read_responses_for_sheet(db, page, sheet_instance)
     refresh_page_responses_for_status(db, page)
+    _handle_duplicate_page(db, page, sheet_instance)
     normalize_page_review_status(page)
     if responses_created == 0:
         page.review_status = "needs_review"
@@ -197,10 +199,37 @@ def replace_duplicate_page(page_id: int, db: Session = Depends(get_db)) -> Redir
     if old_page is None:
         raise HTTPException(status_code=404)
     exam = get_run_or_404(db, page.scan_batch.exam_id, for_write=True)
+    if page.review_status != "duplicate_pending" or old_page.review_status not in (
+        "ok",
+        "needs_review",
+    ):
+        raise HTTPException(status_code=409)
+    if not page.responses:
+        # Older databases discarded pending rows.
+        align_scanned_page(page, page.sheet_instance)
+        _read_responses_for_sheet(db, page, page.sheet_instance)
+        refresh_page_responses_for_status(db, page)
+    if not page.responses or page.alignment_status == "failed":
+        raise HTTPException(status_code=409)
+    if (
+        old_page.sheet_instance_id != page.sheet_instance_id
+        or old_page.scan_batch.exam_id != exam.id
+    ):
+        raise HTTPException(status_code=409)
+    # With three or more scans the remaining choices now refer to the new incumbent.
+    for other in db.scalars(
+        select(ScannedPage).where(
+            ScannedPage.duplicate_of_page_id == old_page.id,
+            ScannedPage.id != page.id,
+            ScannedPage.review_status == "duplicate_pending",
+        )
+    ):
+        other.duplicate_of_page_id = page.id
     old_page.review_status = "replaced"
     old_page.replaced_by_page_id = page.id
     page.review_status = "ok"
     page.qr_status = "ok"
+    normalize_page_review_status(page)
     page.mapping_note = f"Teacher replaced scan page {old_page.id} with this page."
     db.commit()
     maybe_finalize_exam(db, exam)
@@ -213,6 +242,8 @@ def keep_old_duplicate_page(page_id: int, db: Session = Depends(get_db)) -> Redi
     if page is None:
         raise HTTPException(status_code=404)
     exam = get_run_or_404(db, page.scan_batch.exam_id, for_write=True)
+    if page.review_status != "duplicate_pending":
+        raise HTTPException(status_code=409)
     page.review_status = "ignored_duplicate"
     page.qr_status = "ignored_duplicate"
     page.mapping_note = "Teacher kept the existing scan and ignored this duplicate."
@@ -240,7 +271,8 @@ async def upload_scan_batch(
         try:
             batch = create_scan_batch(db, exam_id, file.filename, content)
             process_scan_batch(db, batch)
-        except (ValueError, Exception) as exc:
+        except Exception as exc:
+            db.rollback()
             errors.append(f"{file.filename}: {exc}")
     maybe_finalize_exam(db, exam)
     if errors:
@@ -258,6 +290,7 @@ def reprocess_exam_scans(exam_id: int, db: Session = Depends(get_db)) -> Redirec
         try:
             reprocess_unmatched_pages(db, batch)
         except ValueError as exc:
+            db.rollback()
             errors.append(f"{batch.uploaded_file_name}: {exc}")
     maybe_finalize_exam(db, exam)
     if errors:
@@ -275,6 +308,7 @@ def reprocess_exam_scans_full(exam_id: int, db: Session = Depends(get_db)) -> Re
         try:
             process_scan_batch(db, batch, force=True)
         except ValueError as exc:
+            db.rollback()
             errors.append(f"{batch.uploaded_file_name}: {exc}")
     maybe_finalize_exam(db, exam)
     if errors:

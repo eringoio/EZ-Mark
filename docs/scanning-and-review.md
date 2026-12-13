@@ -43,6 +43,16 @@ Uploaded batches can be reprocessed per-session or per-page:
 
 Deleting an upload removes its processed pages and responses and invalidates calculated results for the session until results are recalculated.
 
+## Rescans and final reports
+
+For a Standard Test, a second scan of the same assigned sheet waits for a decision. Choose **keep old** or **replace** before grading. Replacement keeps the new answers available for review. Replaced and ignored pages do not appear in per-question reports.
+
+The reader checks the printed QR corner before alignment, including quarter turns. If alignment fails, rescan the page upright. For a manually assigned sheet with no readable QR, verify orientation yourself. A failed processing attempt rolls back the database changes for that batch. A successful full reprocess still discards corrections as described above.
+
+For Peer Evaluation, copies of the same form share a QR. Different scans remain valid. An identical file already counted for the same group is skipped to avoid double counting. Check the page totals before exporting.
+
+Final downloads return HTTP 409 while required sheets, duplicate decisions or reviews are outstanding. Reconcile missing sheets in the roster and check uploads before retrying. Only runs archived from results-ready status can export stored final results.
+
 ## After review
 
 Calculated results always come from the **final reviewed responses** — the scoring service reads nothing else. When any correction lands, recalculate results (or they're recalculated by the session's finalize step) before trusting exports.
